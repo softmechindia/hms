@@ -14,8 +14,15 @@ function Patients({ refreshKey }) {
     try {
       setLoading(true);
       const response = await GetMyBookings({ user_id: "ST0001" });
+
       if (response.fullData && response.fullData.success === 1) {
-        setDoctors(response.fullData.data);
+        const doctorData = response.fullData.data || [];
+
+        const filteredDoctors = doctorData.filter(
+          (doctor) => doctor.doctor_name?.trim()
+        );
+
+        setDoctors(filteredDoctors);
       }
     } catch (error) {
       console.error("Error fetching bookings:", error);

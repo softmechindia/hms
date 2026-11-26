@@ -24,8 +24,10 @@ import { useOutletContext } from "react-router-dom";
 
 import { validateAppointment } from "../../../Appointment/validation";
 import { getFieldBorderClass } from "../../../Appointment/helpers";
-import { hasActiveAppointmentOnDate } from "../../../Appointment/activeAppointment";
-
+import {
+  hasActiveAppointmentOnDate,
+  findActiveAppointmentOnDate,
+} from "../../../Appointment/activeAppointment";
 // ─────────────────────────────────────────────────────────────────
 // Form Component
 // Handles patient search, form fill, and appointment booking/update.
@@ -119,11 +121,11 @@ function Form({ onBookingSuccess }) {
     appointment_mode: "Offline",
     payment_mode: "Cash",
     paid_amount: "0",
-    reserved: "No",       
-    review_patient: "No", 
+    reserved: "No",
+    review_patient: "No",
     review_payment: "No",
     ref_by: "",
-    vstatus: "confirmed",
+    vstatus: "booking",
     created_by: "ST0001",
   };
 
@@ -159,10 +161,15 @@ function Form({ onBookingSuccess }) {
   };
 
   // ─────────────────────────────────────────────────────────────────
-  // handleResetForm — Full reset via Reset button or clearing search input.
+  // handleResetForm — Full reset via Reset button, clearing search input,
+  // or after an appointment is cancelled.
+  // Also cancels any pending/in-flight search so the dropdown cannot
+  // re-open with old results after the reset.
   //  ─────────────────────────────────────────────────────────────────
   const handleResetForm = () => {
-    setFormData(initialFormState);
+    clearTimeout(searchTimerRef.current);
+    searchIdRef.current += 1;              // in-flight search ka result ignore hoga
+    setFormData({ ...initialFormState, appointment_date: getToday() });
     setSelectedPatientId("");
     setHasActiveDateAppointment(false);
     setLoadedHistory([]);
@@ -173,7 +180,7 @@ function Form({ onBookingSuccess }) {
   };
 
   const resetFormAfterPrint = () => {
-    setFormData(initialFormState);
+    setFormData({ ...initialFormState, appointment_date: getToday() });
     setSelectedPatientId("");
     setLoadedHistory([]);
     setHasActiveDateAppointment(false);
@@ -181,6 +188,19 @@ function Form({ onBookingSuccess }) {
     setShowSearchDropdown(false);
     setSuccessMessage("");
     clearError();
+  };
+
+
+  // handleCancelSuccess
+  const handleCancelSuccess = async () => {
+    handleResetForm();
+    setSuccessMessage("Appointment cancelled.");
+
+
+
+    await refreshSlots(getToday());
+    if (onBookingSuccess) onBookingSuccess();
+    if (triggerRefresh) triggerRefresh();
   };
 
   const handlePatientTypeChange = (e) => {
@@ -269,19 +289,8 @@ function Form({ onBookingSuccess }) {
     }
   };
 
-
-
-
-
-
-
-
-
-
   const selectPatient = (patient) => {
     const pId = patient.userID || patient.id || patient.patient_id || "";
-
-
 
     // Derive birth_of_year from age when the API returns it empty
     const rawBirthYear = patient.birth_of_year || "";
@@ -312,8 +321,6 @@ function Form({ onBookingSuccess }) {
     setHasActiveDateAppointment(false);
     setLoadedHistory([]);
     clearError();
-
-
   };
 
   // ─────────────────────────────────────────────────────────────────
@@ -356,6 +363,16 @@ function Form({ onBookingSuccess }) {
     );
   }, [loadedHistory, formData.appointment_date, selectedPatientId]);
 
+  const refreshSlots = async (date) => {
+    if (!date) return;
+    try {
+      const r = await getAvailableSlots(date);
+      const slots = r?.fullData?.slots || r?.slots || [];
+      setAvailableSlots(Array.isArray(slots) ? slots : []);
+    } catch (err) {
+      console.error("Slot refresh error:", err);
+    }
+  };
 
   //________________________________________________handleSave______________________________________________
   const handleSave = async () => {
@@ -376,13 +393,13 @@ function Form({ onBookingSuccess }) {
     isSavingRef.current = true;
     setIsSaving(true);
 
-    const currentId = formData.patient_id?.trim() || "";
     const selectedDate = formData.appointment_date;
 
     // Build payload — reserved and review are optional checkboxes, never block submission
     const payload = {
       ...formData,
       doctor_fees: (formData.doctor_fees || "0").toString(),
+      patient_id: formData.patient_type === "0" ? selectedPatientId : "",
       reserved: formData.reserved === "Yes" || formData.reserved === true ? "Yes" : "No",
       review_patient: formData.review_patient === "Yes" || formData.review_patient === true ? "Yes" : "No",
       paid_amount: (formData.paid_amount || "0").toString(),
@@ -391,7 +408,17 @@ function Form({ onBookingSuccess }) {
     try {
       // Patient already has an active appointment on the selected date: UPDATE
       if (hasActiveDateAppointment) {
-        const response = await updateAppointment(payload);
+        // Find the active appointment on the selected date so the server knows which one to update
+        const activeAppt = findActiveAppointmentOnDate(loadedHistory, selectedDate);
+        const appointmentId = activeAppt?.appointment_id || activeAppt?.id;
+
+        if (!appointmentId) {
+          setErrorMessage("Could not find the appointment to update. Please refresh and try again.");
+          return;
+        }
+
+        const response = await updateAppointment({ ...payload, appointment_id: appointmentId });
+
         const fullData = response?.fullData || {};
         const ok =
           typeof fullData === "object" &&
@@ -415,37 +442,39 @@ function Form({ onBookingSuccess }) {
       // No active appointment today: BOOK NEW
       const response = await bookAppointment(payload);
 
-      // Expected API response: { success: 1, Appointment_id, Invoice_no, user_id, message, history }
+      // API response: { success: 1, Appointment_id, Invoice_no, user_id, message}
       const fullData = response?.fullData || {};
       const isSuccess = fullData?.success === 1 || fullData?.success === "1";
 
       if (isSuccess) {
-        setSuccessMessage(fullData?.message || "Appointment booked successfully!");
+        const { Appointment_id, Invoice_no, user_id, message } = fullData;
 
-        const newAppt = {
-          appointment_id: fullData?.Appointment_id || "",
-          appointment_date: selectedDate,
-          vstatus: "booking",
-        };
-        setLoadedHistory((prev) => [newAppt, ...prev]);
+        setSuccessMessage(message || "Appointment booked successfully");
+
         setHistoryRefreshKey((prev) => prev + 1);
 
-        try {
-          const updatedSlots = await getAvailableSlots(formData.appointment_date);
-          setAvailableSlots(updatedSlots?.fullData?.slots || updatedSlots?.slots || []);
-        } catch (e) {
-          // Booking already saved; slot refresh failure should not block printing
-        }
-
-        // Open print receipt window
-        const apptId = fullData?.Appointment_id || "APT-" + Date.now();
-        const userId = fullData?.user_id || currentId || "PAT-NEW";
-        const invoice = fullData?.Invoice_no || "";
-        appbooking_print(apptId, userId, invoice);
+        await refreshSlots(selectedDate);
 
         if (onBookingSuccess) onBookingSuccess();
         if (triggerRefresh) triggerRefresh();
+
+        // Never print a receipt with an ID the server did not send
+        if (!Appointment_id || !user_id) {
+          setErrorMessage("Booking saved, but the ID was not received. Check Patient History and re-print.");
+        } else {
+          appbooking_print(Appointment_id, user_id, Invoice_no || "");
+        }
+
+        // Booking done: clear the time so a repeat click fails validation
+        // instead of creating a duplicate while history is still reloading.
+        setFormData((prev) => ({ ...prev, appointment_time: "" }));
       } else {
+        // Server answered but not with success. The row may still have been saved
+        // (e.g. PHP warning printed before the JSON), so show the real state.
+        console.error("Booking not confirmed, raw server response:", fullData);
+        setHistoryRefreshKey((prev) => prev + 1);
+        await refreshSlots(selectedDate);
+
         // If the server sends an HTML error page, fullData is a string
         setErrorMessage(
           typeof fullData === "string"
@@ -454,14 +483,17 @@ function Form({ onBookingSuccess }) {
         );
       }
     } catch (err) {
-      setErrorMessage("Server error. Please try again.");
+      console.error("handleSave error:", err);
+      // Network/timeout: request may still have reached the server, so re-sync the UI
+      setHistoryRefreshKey((prev) => prev + 1);
+      await refreshSlots(selectedDate);
+      setErrorMessage("Server error. Please check Patient History before trying again.");
     } finally {
       // Runs on every path (success, failure, early return), so the button never stays locked
       isSavingRef.current = false;
       setIsSaving(false);
     }
   };
-
 
   // ─────────────────────────────────────────────────────────────────
   // fetchSlots
@@ -888,7 +920,7 @@ function Form({ onBookingSuccess }) {
             userID={selectedPatientId}
             refreshKey={historyRefreshKey}
             onHistoryLoaded={setLoadedHistory}
-            onCancelSuccess={setLoadedHistory}
+            onCancelSuccess={handleCancelSuccess}
           />
         </div>
 
