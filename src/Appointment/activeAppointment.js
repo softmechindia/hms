@@ -1,27 +1,28 @@
-const ACTIVE_STATUSES = ["booking", "pending"];
+const ACTIVE_STATUSES = ["booking", "pending", "confirmed"];
 
+export const toYMD = (value) => {
+  const s = String(value ?? "").trim().split(/[ T]/)[0];
+  const pad = (n) => String(n).padStart(2, "0");
 
-const toYMD = (value) => {
-  const s = String(value ?? "").trim().slice(0, 10);
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  const m = s.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
-  return m ? `${m[3]}-${m[2]}-${m[1]}` : "";
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return `${m[1]}-${pad(m[2])}-${pad(m[3])}`;
+
+  m = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  return m ? `${m[3]}-${pad(m[2])}-${pad(m[1])}` : "";
 };
-
-
-// update API needs.
-export function findActiveAppointmentOnDate(history, date) {
-  const target = toYMD(date);
-  if (!Array.isArray(history) || !target) return null;
+// Sirf AAJ ki active appointment dhundta hai. Upcoming/future ka logic nahi hai.
+export function findTodayActiveAppointment(history, today) {
+  const t = toYMD(today);
+  if (!Array.isArray(history) || !t) return null;
 
   return (
     history.find((item) => {
       const status = String(item?.vstatus || item?.status || "").toLowerCase();
-      const itemDate = toYMD(item?.appointment_date || item?.date);
-      return ACTIVE_STATUSES.includes(status) && itemDate === target;
+      const d = toYMD(item?.appointment_date || item?.date);
+      return ACTIVE_STATUSES.includes(status) && d === t;
     }) || null
   );
 }
 
-export const hasActiveAppointmentOnDate = (history, date) =>
-  findActiveAppointmentOnDate(history, date) !== null;
+export const hasActiveTodayAppointment = (history, today) =>
+  findTodayActiveAppointment(history, today) !== null;

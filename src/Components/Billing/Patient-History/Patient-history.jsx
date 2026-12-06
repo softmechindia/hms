@@ -3,12 +3,15 @@ import { searchHistory } from "../../../api/endpoints/authApi";
 import PatientHistoryCancelPopup from "../../Doctor/Popup/Patient-History-Cancel-App";
 import { Clock } from "lucide-react";
 import PatientHistorySkeleton from "../Loaders/Patient-History-Skelton";
+import { toYMD } from "../../../Appointment/activeAppointment";
+
+// Today's date in YYYY-MM-DD format (local India time)
+const getToday = () => new Date().toLocaleDateString("en-CA");
 
 function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess }) {
   const [historyData, setHistoryData] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [patientName, setPatientName] = useState("")
-
+  const [patientName, setPatientName] = useState("");
 
   // Popup states
   const [showCancelPopup, setShowCancelPopup] = useState(false);
@@ -18,25 +21,30 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
   const totalVisibleRows = 6;
   const contentHeight = rowHeight * totalVisibleRows;
 
+
   useEffect(() => {
     if (!userID) {
       setHistoryData([]);
+      setPatientName("");
       return;
     }
+
+    let ignore = false;
 
     const fetchHistory = async () => {
       setLoading(true);
 
       try {
         const response = await searchHistory({ search_by: userID });
-        const rawData = response?.fullData || response;
+        if (ignore) return;
 
+        const rawData = response?.fullData || response;
         let list = [];
 
         if (Array.isArray(rawData?.user_data) && rawData.user_data.length > 0) {
           const userDataObj = rawData.user_data[0];
           setPatientName(userDataObj?.user_name || "");
-          list = rawData.user_data[0]?.history || [];
+          list = userDataObj?.history || [];
         } else if (Array.isArray(rawData?.history)) {
           list = rawData.history;
         } else if (Array.isArray(rawData?.data)) {
@@ -45,22 +53,42 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
           list = rawData;
         }
 
+        // Latest date (and time) first
+        list = [...list].sort((a, b) => {
+          const da = toYMD(a.appointment_date || a.date);
+          const db = toYMD(b.appointment_date || b.date);
+          if (da !== db) return db.localeCompare(da);
+          return String(b.appointment_time || b.time || "").localeCompare(
+            String(a.appointment_time || a.time || "")
+          );
+        });
+
         setHistoryData(list);
+        // Parent (Form) needs the loaded list to know if today's active appointment exists
         if (onHistoryLoaded) onHistoryLoaded(list);
       } catch (err) {
+        if (ignore) return;
         console.error("History fetch error:", err);
         setHistoryData([]);
       } finally {
-        setLoading(false);
+        if (!ignore) setLoading(false);
       }
     };
 
     fetchHistory();
+
+    return () => {
+      ignore = true;
+    };
   }, [userID, refreshKey]);
 
-  const isCancellable = (vstatus) => {
+  // Only today's or future active bookings can be cancelled.
+  // Previous dates stay visible but disabled.
+  const isCancellable = (vstatus, dateValue) => {
     const s = (vstatus || "").toLowerCase();
-    return s === "booking" || s === "confirmed" || s === "pending";
+    const d = toYMD(dateValue);
+    const statusOk = s === "booking" || s === "confirmed" || s === "pending";
+    return statusOk && d !== "" && d >= getToday();
   };
 
   const handleCancel = (item) => {
@@ -70,34 +98,34 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
 
   // Called when the popup successfully cancels the appointment via API
   const handleSuccessCancel = (appId, reason) => {
-
     const updatedList = historyData.map((h) => {
       const currentId = h.appointment_id || h.id;
 
       return String(currentId) === String(appId)
         ? {
-          ...h,
-          vstatus: "cancel",
-          status: "cancel",
-          cancel_reason: reason
-        }
+            ...h,
+            vstatus: "cancel",
+            status: "cancel",
+            cancel_reason: reason,
+          }
         : h;
     });
 
-    // Update history in current component
+    // Update history in this component
     setHistoryData(updatedList);
 
-    // Send updated history to parent component
-    if (onCancelSuccess) {
-      onCancelSuccess(updatedList);
-    }
+    // Give the parent the updated list right away, so the Save & Print
+    // button becomes active again without waiting for a refetch
+    if (onHistoryLoaded) onHistoryLoaded(updatedList);
+
+    // Tell the parent to refresh slots / counters / history
+    if (onCancelSuccess) onCancelSuccess(updatedList);
 
     // Automatically close popup after 2.5 seconds
     setTimeout(() => {
       setShowCancelPopup(false);
       setSelectedAppointment(null);
     }, 2500);
-
   };
 
   const getStatusBadge = (vstatus) => {
@@ -116,7 +144,6 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
         <h1 className="text-[12px] font-bold text-white text-center py-4 bg-[#4F6EEA] tracking-wider shrink-0">
           Patient History
         </h1>
-
 
         <div className="relative overflow-hidden" style={{ height: `${contentHeight}px` }}>
           {!userID ? (
@@ -150,12 +177,15 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
                       const time = item.appointment_time || item.time || "";
                       const doc = item.doctor_name || item.doctor_id || item.doctor || "N/A";
                       const status = item.vstatus || item.status || "N/A";
+                      const canCancel = isCancellable(status, date);
+                      const isPast = toYMD(date) !== "" && toYMD(date) < getToday();
 
                       return (
                         <tr
                           key={appId !== "N/A" ? appId : index}
-                          className={`${index % 2 === 0 ? "bg-white" : "bg-gray-50"
-                            } border-b border-gray-100`}
+                          className={`${
+                            index % 2 === 0 ? "bg-white" : "bg-gray-50"
+                          } border-b border-gray-100 ${isPast ? "text-gray-400" : ""}`}
                           style={{ height: `${rowHeight}px` }}
                         >
                           <td className="text-center font-medium">{index + 1}</td>
@@ -171,7 +201,9 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
                             </div>
                           </td>
                           <td className="text-center truncate">{appId}</td>
-                          <td className="text-center truncate font-medium text-gray-800 px-1">{patientName}</td>
+                          <td className={`text-center truncate font-medium px-1 ${isPast ? "text-gray-400" : "text-gray-800"}`}>
+                            {patientName}
+                          </td>
                           <td className="text-center truncate px-1">{doc}</td>
                           <td className="text-center">
                             <span
@@ -184,12 +216,13 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
                           </td>
                           <td className="text-center">
                             <button
-                              onClick={() => isCancellable(status) && handleCancel(item)}
-                              disabled={!isCancellable(status)}
-                              className={`px-2 py-1 rounded text-white text-[10px] font-bold transition ${isCancellable(status)
-                                ? "bg-red-500 hover:bg-red-600 cursor-pointer"
-                                : "bg-gray-400 opacity-60 cursor-not-allowed"
-                                }`}
+                              onClick={() => canCancel && handleCancel(item)}
+                              disabled={!canCancel}
+                              className={`px-2 py-1 rounded text-white text-[10px] font-bold transition ${
+                                canCancel
+                                  ? "bg-red-500 hover:bg-red-600 cursor-pointer"
+                                  : "bg-gray-400 opacity-60 cursor-not-allowed"
+                              }`}
                             >
                               Cancel
                             </button>
@@ -199,7 +232,7 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
                     })
                   ) : (
                     <tr>
-                      <td colSpan="6" className="text-center py-10 text-gray-400 text-xs">
+                      <td colSpan="7" className="text-center py-10 text-gray-400 text-xs">
                         No history found for this patient.
                       </td>
                     </tr>
@@ -229,9 +262,3 @@ function PatientsHistory({ userID, refreshKey, onHistoryLoaded, onCancelSuccess 
 }
 
 export default PatientsHistory;
-
-
-
-
-
-

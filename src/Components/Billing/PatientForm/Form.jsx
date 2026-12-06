@@ -11,7 +11,6 @@ import { printAppointmentReceipt } from "../../../utils/printAppointmentReceipt"
 import { FaUser } from "react-icons/fa";
 import {
   bookAppointment,
-  updateAppointment,
   getAvailableSlots,
   getEducations,
   getOccupations,
@@ -25,13 +24,48 @@ import { useOutletContext } from "react-router-dom";
 import { validateAppointment } from "../../../Appointment/validation";
 import { getFieldBorderClass } from "../../../Appointment/helpers";
 import {
-  hasActiveAppointmentOnDate,
-  findActiveAppointmentOnDate,
+  hasActiveTodayAppointment,
+  findTodayActiveAppointment,
 } from "../../../Appointment/activeAppointment";
-// ─────────────────────────────────────────────────────────────────
-// Form Component
-// Handles patient search, form fill, and appointment booking/update.
-// ─────────────────────────────────────────────────────────────────
+
+const parseServerData = (raw) => {
+  if (raw && typeof raw === "object") return raw;
+  if (typeof raw !== "string") return {};
+
+  // 1) { ... } ke beech ka hissa parse karo
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start !== -1 && end > start) {
+    try {
+      return JSON.parse(raw.slice(start, end + 1));
+    } catch {
+      /* neeche regex fallback chalega */
+    }
+  }
+
+    // 2) JSON toota hua ho tab bhi success aur IDs regex se nikalo
+    const pick = (key) => {
+      const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"?([^",}\\s]+)"?`));
+      return m ? m[1] : "";
+    };
+    if (pick("success") === "1") {
+      return {
+        success: 1,
+        Appointment_id: pick("Appointment_id"),
+        Invoice_no: pick("Invoice_no"),
+        user_id: pick("user_id"),
+        message: "Appointment booked successfully",
+      };
+  }
+
+  // 3) Asli error text (tags hata kar)
+  return {
+    success: 0,
+    message: raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300),
+  };
+};
+
+
 function Form({ onBookingSuccess }) {
   // triggerRefresh comes from Layout via outlet context.
   // Calling it updates the Navbar appointment counters.
@@ -131,11 +165,6 @@ function Form({ onBookingSuccess }) {
 
   const [formData, setFormData] = useState(initialFormState);
 
-  // ─────────────────────────────────────────────────────────────────
-  // getBorderClass
-  // Red border on the field that failed validation, normal otherwise.
-  // "Old patient without ID" error is shown on the Patient Type box.
-  // ─────────────────────────────────────────────────────────────────
   const getBorderClass = (field) => {
     const target =
       field === "patient_type" && errorField === "patient_id" ? "patient_id" : field;
@@ -148,24 +177,24 @@ function Form({ onBookingSuccess }) {
     setErrorField("");
   };
 
-  //prrint PF  appbooking_print//
-  const appbooking_print = (appointment_id, patient_id, invoice_no = "") => {
+  const appbooking_print = (appointment_id, patient_id, invoice_no = "", resetAfter = true) => {
     printAppointmentReceipt({
       appointment_id,
       patient_id,
       invoice_no,
       fallbackData: formData,
       onError: setErrorMessage,
-      onAfterWindowOpen: resetFormAfterPrint,
+      onAfterWindowOpen: resetAfter ? resetFormAfterPrint : undefined,
     });
   };
+  const handleRePrint = () => {
+    const appt = findTodayActiveAppointment(loadedHistory, getToday());
+    const id = appt?.appointment_id || appt?.id;
+    if (!id) return setErrorMessage("No appointment found to print.");
+    appbooking_print(id, selectedPatientId, "");
+  };
 
-  // ─────────────────────────────────────────────────────────────────
-  // handleResetForm — Full reset via Reset button, clearing search input,
-  // or after an appointment is cancelled.
-  // Also cancels any pending/in-flight search so the dropdown cannot
-  // re-open with old results after the reset.
-  //  ─────────────────────────────────────────────────────────────────
+
   const handleResetForm = () => {
     clearTimeout(searchTimerRef.current);
     searchIdRef.current += 1;              // in-flight search ka result ignore hoga
@@ -194,7 +223,9 @@ function Form({ onBookingSuccess }) {
   // handleCancelSuccess
   const handleCancelSuccess = async () => {
     handleResetForm();
-    setSuccessMessage("Appointment cancelled.");
+    setAvailableSlots([]);
+    if (onBookingSuccess) onBookingSuccess();
+    if (triggerRefresh) triggerRefresh();
 
 
 
@@ -354,19 +385,18 @@ function Form({ onBookingSuccess }) {
     }
   }, [errorMessage]);
 
-  // Update Info vs Save & Print:
-  // patient ki selected date par active appointment hai ya nahi
+
   useEffect(() => {
     setHasActiveDateAppointment(
       Boolean(selectedPatientId) &&
-      hasActiveAppointmentOnDate(loadedHistory, formData.appointment_date)
+      hasActiveTodayAppointment(loadedHistory, getToday())
     );
-  }, [loadedHistory, formData.appointment_date, selectedPatientId]);
+  }, [loadedHistory, selectedPatientId]);
 
-  const refreshSlots = async (date) => {
-    if (!date) return;
+  const refreshSlots = async (date, doctorId) => {
+    if (!date || !doctorId) return;
     try {
-      const r = await getAvailableSlots(date);
+      const r = await getAvailableSlots(date, doctorId);
       const slots = r?.fullData?.slots || r?.slots || [];
       setAvailableSlots(Array.isArray(slots) ? slots : []);
     } catch (err) {
@@ -376,144 +406,95 @@ function Form({ onBookingSuccess }) {
 
   //________________________________________________handleSave______________________________________________
   const handleSave = async () => {
-    // A save is already running: ignore this click
+    // 1) Double-click guard: save already chal raha hai to ye click ignore karo
     if (isSavingRef.current) return;
 
+    // 2) Aaj ki active booking hai (button amber): kuch nahi hoga.
+    //    Pehle History se Cancel karna hoga.
+    if (hasActiveDateAppointment) return;
+
+    // 3) Purana error saaf karo
     setErrorMessage("");
     setErrorField("");
 
-    // Validation lives in validation.js (pure function, unit tested)
+    // 4) Validation (validation.js). Fail ho to red border + uska message
     const check = validateAppointment({ ...formData, patient_id: selectedPatientId });
     if (!check.valid) {
       setErrorField(check.field);
       return setErrorMessage(check.message);
     }
 
-    // Lock only after validation passes, so a failed validation never locks the button
+    // 5) Lock validation ke baad, taaki validation fail par button na atke
     isSavingRef.current = true;
     setIsSaving(true);
 
+    // 6) Save ke baad slots isi date/doctor ke refresh honge
     const selectedDate = formData.appointment_date;
+    const selectedDoctor = formData.doctor_id;
 
-    // Build payload — reserved and review are optional checkboxes, never block submission
+    // 7) Server ko jaane wala data
     const payload = {
       ...formData,
       doctor_fees: (formData.doctor_fees || "0").toString(),
       patient_id: formData.patient_type === "0" ? selectedPatientId : "",
-      reserved: formData.reserved === "Yes" || formData.reserved === true ? "Yes" : "No",
-      review_patient: formData.review_patient === "Yes" || formData.review_patient === true ? "Yes" : "No",
+      reserved: formData.reserved === "Yes" ? "Yes" : "No",
+      review_patient: formData.review_patient === "Yes" ? "Yes" : "No",
       paid_amount: (formData.paid_amount || "0").toString(),
     };
 
     try {
-      // Patient already has an active appointment on the selected date: UPDATE
-      if (hasActiveDateAppointment) {
-        // Find the active appointment on the selected date so the server knows which one to update
-        const activeAppt = findActiveAppointmentOnDate(loadedHistory, selectedDate);
-        const appointmentId = activeAppt?.appointment_id || activeAppt?.id;
-
-        if (!appointmentId) {
-          setErrorMessage("Could not find the appointment to update. Please refresh and try again.");
-          return;
-        }
-
-        const response = await updateAppointment({ ...payload, appointment_id: appointmentId });
-
-        const fullData = response?.fullData || {};
-        const ok =
-          typeof fullData === "object" &&
-          (fullData?.success === 1 || fullData?.success === "1" || response?.status === true);
-
-        if (ok) {
-          setSuccessMessage(fullData?.message || "Appointment updated successfully!");
-          setHistoryRefreshKey((prev) => prev + 1);
-          if (onBookingSuccess) onBookingSuccess();
-          if (triggerRefresh) triggerRefresh();
-        } else {
-          setErrorMessage(
-            typeof fullData === "string"
-              ? "Server error: the update was not saved. Please contact the admin."
-              : fullData?.message || "Update failed. Please try again."
-          );
-        }
-        return;
-      }
-
-      // No active appointment today: BOOK NEW
       const response = await bookAppointment(payload);
+      const data = parseServerData(response?.fullData ?? response);
 
-      // API response: { success: 1, Appointment_id, Invoice_no, user_id, message}
-      const fullData = response?.fullData || {};
-      const isSuccess = fullData?.success === 1 || fullData?.success === "1";
-
-      if (isSuccess) {
-        const { Appointment_id, Invoice_no, user_id, message } = fullData;
-
-        setSuccessMessage(message || "Appointment booked successfully");
-
-        setHistoryRefreshKey((prev) => prev + 1);
-
-        await refreshSlots(selectedDate);
+      if (data.success === 1 || data.success === "1") {
+        setSuccessMessage(data.message || "");
 
         if (onBookingSuccess) onBookingSuccess();
         if (triggerRefresh) triggerRefresh();
 
-        // Never print a receipt with an ID the server did not send
-        if (!Appointment_id || !user_id) {
-          setErrorMessage("Booking saved, but the ID was not received. Check Patient History and re-print.");
-        } else {
-          appbooking_print(Appointment_id, user_id, Invoice_no || "");
+        if (data.Appointment_id && data.user_id) {
+          appbooking_print(data.Appointment_id, data.user_id, data.Invoice_no || "");
         }
 
-        // Booking done: clear the time so a repeat click fails validation
-        // instead of creating a duplicate while history is still reloading.
         setFormData((prev) => ({ ...prev, appointment_time: "" }));
       } else {
-        // Server answered but not with success. The row may still have been saved
-        // (e.g. PHP warning printed before the JSON), so show the real state.
-        console.error("Booking not confirmed, raw server response:", fullData);
-        setHistoryRefreshKey((prev) => prev + 1);
-        await refreshSlots(selectedDate);
-
-        // If the server sends an HTML error page, fullData is a string
-        setErrorMessage(
-          typeof fullData === "string"
-            ? "Server error: the appointment was not saved. Please contact the admin."
-            : fullData?.message || "Booking failed. Please try again."
-        );
+        setErrorMessage(data.message || "");
       }
     } catch (err) {
-      console.error("handleSave error:", err);
-      // Network/timeout: request may still have reached the server, so re-sync the UI
-      setHistoryRefreshKey((prev) => prev + 1);
-      await refreshSlots(selectedDate);
-      setErrorMessage("Server error. Please check Patient History before trying again.");
+      setErrorMessage(err?.response?.data?.message || "");
     } finally {
-      // Runs on every path (success, failure, early return), so the button never stays locked
+      // Har case me History aur slots refresh, phir button unlock
+      setHistoryRefreshKey((prev) => prev + 1);
+      await refreshSlots(selectedDate, selectedDoctor);
       isSavingRef.current = false;
       setIsSaving(false);
     }
   };
-
   // ─────────────────────────────────────────────────────────────────
   // fetchSlots
-  // Whenever the appointment date changes, fetch the available time
-  // slots for that date from the API.
-  // ─────────────────────────────────────────────────────────────────
+
   useEffect(() => {
     const fetchSlots = async () => {
-      if (!formData.appointment_date) return;
+      const date = formData.appointment_date;
+      const doctorId = formData.doctor_id;
+
+      if (!date || !doctorId) {
+        setAvailableSlots([]);
+        return;
+      }
       try {
-        const response = await getAvailableSlots(formData.appointment_date);
+        const response = await getAvailableSlots(date, doctorId);
+
         const slotsData = response?.fullData?.slots || response?.slots || [];
         setAvailableSlots(Array.isArray(slotsData) ? slotsData : []);
       } catch (err) {
+        console.error("Fetch slots error:", err);
         setAvailableSlots([]);
-        setErrorMessage("Could not load time slots. Please try again.");
       }
-    };
+    }
     fetchSlots();
-  }, [formData.appointment_date]);
+  }, [formData.appointment_date, formData.doctor_id]);
+
 
   // Close the time slot dropdown when clicking outside of it
   useEffect(() => {
@@ -640,7 +621,7 @@ function Form({ onBookingSuccess }) {
               {selectedPatientId && (
                 <button
                   type="button"
-                  onClick={() => appbooking_print("RE-PRINT", selectedPatientId, "")}
+                  onClick={handleRePrint}
                   className="bg-white text-blue-700 px-3 py-2 text-sm rounded cursor-pointer font-semibold"
                 >
                   🖨️ Re-Print

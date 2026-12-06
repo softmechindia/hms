@@ -16,12 +16,14 @@ export const bookAppointment = async (appointmentDetails) => {
 };
 
 
-//   FETCH AVAILABLE SLOTS
-export const getAvailableSlots = async (date) => {
-    const payload = { appointment_date: date };
+//   FETCH AVAILABLE SLOTS (doctor-wise)
+export const getAvailableSlots = async (date, doctorId) => {
+    const payload = {
+        appointment_date: date,
+        doctor_id: doctorId,
+    };
     return proxyApiRequest("/get_available_slots", "POST", payload);
 };
-
 
 
 //   List of available occupations 
