@@ -9,6 +9,7 @@ import AddCityPopup from "../Popup/AddCityPopup";
 import EditCityPopup from "../Popup/EditCityPopup";
 import { printAppointmentReceipt } from "../../../utils/printAppointmentReceipt";
 import { FaUser } from "react-icons/fa";
+
 import {
   bookAppointment,
   getAvailableSlots,
@@ -21,49 +22,13 @@ import {
 } from "../../../api/endpoints/authApi";
 import { useOutletContext } from "react-router-dom";
 
-import { validateAppointment } from "../../../Appointment/validation";
+
 import { getFieldBorderClass } from "../../../Appointment/helpers";
+import { validateAppointment } from "../../../Appointment/validation";
 import {
   hasActiveTodayAppointment,
   findTodayActiveAppointment,
 } from "../../../Appointment/activeAppointment";
-
-const parseServerData = (raw) => {
-  if (raw && typeof raw === "object") return raw;
-  if (typeof raw !== "string") return {};
-
-  // 1) { ... } ke beech ka hissa parse karo
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start !== -1 && end > start) {
-    try {
-      return JSON.parse(raw.slice(start, end + 1));
-    } catch {
-      /* neeche regex fallback chalega */
-    }
-  }
-
-    // 2) JSON toota hua ho tab bhi success aur IDs regex se nikalo
-    const pick = (key) => {
-      const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"?([^",}\\s]+)"?`));
-      return m ? m[1] : "";
-    };
-    if (pick("success") === "1") {
-      return {
-        success: 1,
-        Appointment_id: pick("Appointment_id"),
-        Invoice_no: pick("Invoice_no"),
-        user_id: pick("user_id"),
-        message: "Appointment booked successfully",
-      };
-  }
-
-  // 3) Asli error text (tags hata kar)
-  return {
-    success: 0,
-    message: raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300),
-  };
-};
 
 
 function Form({ onBookingSuccess }) {
@@ -124,12 +89,14 @@ function Form({ onBookingSuccess }) {
   // Incrementing this key forces PatientsHistory to re-fetch after a booking or cancel
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
 
+
   // Stop double-click saves:
   // ref = instant guard inside the code, state = makes the button show "Saving..."
   const [isSaving, setIsSaving] = useState(false);
   const isSavingRef = useRef(false);
   const searchTimerRef = useRef(null);
   const searchIdRef = useRef(0);
+
 
   // Default empty state for the form — used on mount and after reset
   const initialFormState = {
@@ -155,9 +122,9 @@ function Form({ onBookingSuccess }) {
     appointment_mode: "Offline",
     payment_mode: "Cash",
     paid_amount: "0",
-    reserved: "No",
-    review_patient: "No",
-    review_payment: "No",
+    reserved: "0",
+    review_patient: "0",
+    review_payment: "0",
     ref_by: "",
     vstatus: "booking",
     created_by: "ST0001",
@@ -190,8 +157,9 @@ function Form({ onBookingSuccess }) {
   const handleRePrint = () => {
     const appt = findTodayActiveAppointment(loadedHistory, getToday());
     const id = appt?.appointment_id || appt?.id;
-    if (!id) return setErrorMessage("No appointment found to print.");
-    appbooking_print(id, selectedPatientId, "");
+    if (!id) return;
+
+    appbooking_print(id, selectedPatientId, appt?.invoice_no || "");
   };
 
 
@@ -406,70 +374,109 @@ function Form({ onBookingSuccess }) {
 
   //________________________________________________handleSave______________________________________________
   const handleSave = async () => {
-    // 1) Double-click guard: save already chal raha hai to ye click ignore karo
+    // STEP 1: Prevent Double Submission
     if (isSavingRef.current) return;
 
-    // 2) Aaj ki active booking hai (button amber): kuch nahi hoga.
-    //    Pehle History se Cancel karna hoga.
-    if (hasActiveDateAppointment) return;
-
-    // 3) Purana error saaf karo
-    setErrorMessage("");
-    setErrorField("");
-
-    // 4) Validation (validation.js). Fail ho to red border + uska message
-    const check = validateAppointment({ ...formData, patient_id: selectedPatientId });
-    if (!check.valid) {
-      setErrorField(check.field);
-      return setErrorMessage(check.message);
+    // STEP 1.5: Validate BEFORE locking and calling the API
+    const result = validateAppointment(formData);
+    if (!result.valid) {
+      setErrorField(result.field);
+      setErrorMessage(result.message);
+      return;
     }
 
-    // 5) Lock validation ke baad, taaki validation fail par button na atke
     isSavingRef.current = true;
     setIsSaving(true);
-
-    // 6) Save ke baad slots isi date/doctor ke refresh honge
-    const selectedDate = formData.appointment_date;
-    const selectedDoctor = formData.doctor_id;
-
-    // 7) Server ko jaane wala data
-    const payload = {
-      ...formData,
-      doctor_fees: (formData.doctor_fees || "0").toString(),
-      patient_id: formData.patient_type === "0" ? selectedPatientId : "",
-      reserved: formData.reserved === "Yes" ? "Yes" : "No",
-      review_patient: formData.review_patient === "Yes" ? "Yes" : "No",
-      paid_amount: (formData.paid_amount || "0").toString(),
-    };
+    clearError();
 
     try {
-      const response = await bookAppointment(payload);
-      const data = parseServerData(response?.fullData ?? response);
 
-      if (data.success === 1 || data.success === "1") {
-        setSuccessMessage(data.message || "");
+      // STEP 2: Frontend Payload Debug
+      console.log("========== REACT API PAYLOAD ==========");
+      console.log(JSON.stringify(formData, null, 2));
+      console.log("========================================");
 
-        if (onBookingSuccess) onBookingSuccess();
-        if (triggerRefresh) triggerRefresh();
+      // STEP 3: API Call
+      const response = await bookAppointment(formData);
 
-        if (data.Appointment_id && data.user_id) {
-          appbooking_print(data.Appointment_id, data.user_id, data.Invoice_no || "");
+      // STEP 4: Extract Response Data
+      const data = response?.fullData || response;
+
+      // STEP 5: Complete API Response Debug
+      console.log("========== API DEBUG ==========");
+      console.log("Complete Response:", response);
+      console.log("Response Type:", typeof response);
+      console.log("Full Data:", response?.fullData);
+      console.log("Extracted Data:", data);
+      console.log("Success:", data?.success);
+      console.log("Message:", data?.message);
+      console.log("Appointment ID:", data?.Appointment_id);
+      console.log("Invoice Number:", data?.Invoice_no);
+      console.log("User ID:", data?.user_id);
+      console.log("History:", data?.history);
+      console.log("================================");
+
+      // STEP 6: Success / Failure Check
+      if (Number(data?.success) === 1) {
+
+        if (formData.patient_type === "1") {
+          appbooking_print(
+            data?.Appointment_id,
+            data?.user_id,
+            data?.Invoice_no,
+            false
+          );
+          handleResetForm();
         }
 
-        setFormData((prev) => ({ ...prev, appointment_time: "" }));
+        // BOOKING SUCCESS
+        console.log("BOOKING SUCCESS:", data);
+
+        setSuccessMessage(
+          data.message || "Appointment booked successfully"
+        );
+
+        // Refresh Appointment Data
+        onBookingSuccess?.();
+        triggerRefresh?.();
+
+
       } else {
-        setErrorMessage(data.message || "");
+
+        // BOOKING FAILED
+        console.error("BOOKING FAILED:", data);
+
+        setErrorMessage(
+          data?.message || "Booking failed"
+        );
       }
+
     } catch (err) {
-      setErrorMessage(err?.response?.data?.message || "");
+
+      // STEP 7: API / SERVER ERROR
+      console.error("========== API ERROR ==========");
+      console.error("Error:", err);
+      console.error("Status:", err?.response?.status);
+      console.error("Error Data:", err?.response?.data);
+      console.error("Error Message:", err?.message);
+      console.error("================================");
+
+      setErrorMessage(
+        err?.response?.data?.message ||
+        "Server error. Please try again."
+      );
+
     } finally {
-      // Har case me History aur slots refresh, phir button unlock
-      setHistoryRefreshKey((prev) => prev + 1);
-      await refreshSlots(selectedDate, selectedDoctor);
+
+      // STEP 8: Release Saving Lock
       isSavingRef.current = false;
       setIsSaving(false);
+
+      console.log("Booking request finished.");
+
     }
   };
+
   // ─────────────────────────────────────────────────────────────────
   // fetchSlots
 
@@ -584,6 +591,7 @@ function Form({ onBookingSuccess }) {
       ...prev,
       doctor_id: selectedId,
       doctor_fees: fees.toString(),
+      appointment_time: "",
     }));
   };
 
