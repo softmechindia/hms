@@ -30,6 +30,8 @@ import {
   findTodayActiveAppointment,
 } from "../../../Appointment/activeAppointment";
 
+//receipt timer
+const AUTO_PRINT_DELAY = 3000;
 
 function Form({ onBookingSuccess }) {
   // triggerRefresh comes from Layout via outlet context.
@@ -98,6 +100,12 @@ function Form({ onBookingSuccess }) {
   const searchIdRef = useRef(0);
 
 
+  const lastBookedApptRef = useRef(null);
+
+  // Auto-print timer of New patient 
+  const autoPrintTimerRef = useRef(null);
+  const [isPrintPending, setIsPrintPending] = useState(false);
+
   // Default empty state for the form — used on mount and after reset
   const initialFormState = {
     patient_id: "",
@@ -132,6 +140,14 @@ function Form({ onBookingSuccess }) {
 
   const [formData, setFormData] = useState(initialFormState);
 
+  const cancelAutoPrint = () => {
+    clearTimeout(autoPrintTimerRef.current);
+    autoPrintTimerRef.current = null;
+    setIsPrintPending(false);
+  };
+
+  useEffect(() => () => clearTimeout(autoPrintTimerRef.current), []);
+
   const getBorderClass = (field) => {
     const target =
       field === "patient_type" && errorField === "patient_id" ? "patient_id" : field;
@@ -143,7 +159,6 @@ function Form({ onBookingSuccess }) {
     setErrorMessage("");
     setErrorField("");
   };
-
   const appbooking_print = (appointment_id, patient_id, invoice_no = "", resetAfter = true) => {
     printAppointmentReceipt({
       appointment_id,
@@ -154,16 +169,23 @@ function Form({ onBookingSuccess }) {
       onAfterWindowOpen: resetAfter ? resetFormAfterPrint : undefined,
     });
   };
+
   const handleRePrint = () => {
-    const appt = findTodayActiveAppointment(loadedHistory, getToday());
+    const last = lastBookedApptRef.current;
+    const appt =
+      last && String(last.patient_id) === String(selectedPatientId)
+        ? last
+        : findTodayActiveAppointment(loadedHistory, getToday());
+
     const id = appt?.appointment_id || appt?.id;
     if (!id) return;
 
-    appbooking_print(id, selectedPatientId, appt?.invoice_no || "");
+    appbooking_print(id, selectedPatientId, appt?.invoice_no || "", false);
   };
 
 
   const handleResetForm = () => {
+    cancelAutoPrint();
     clearTimeout(searchTimerRef.current);
     searchIdRef.current += 1;              // in-flight search ka result ignore hoga
     setFormData({ ...initialFormState, appointment_date: getToday() });
@@ -418,16 +440,10 @@ function Form({ onBookingSuccess }) {
 
       // STEP 6: Success / Failure Check
       if (Number(data?.success) === 1) {
-
-        if (formData.patient_type === "1") {
-          appbooking_print(
-            data?.Appointment_id,
-            data?.user_id,
-            data?.Invoice_no,
-            false
-          );
-          handleResetForm();
-        }
+        const isNewPatient = formData.patient_type === "1";
+        const appointmentId = data?.Appointment_id;
+        const patientId = data?.user_id || formData.patient_id;
+        const invoiceNo = data?.Invoice_no || ""
 
         // BOOKING SUCCESS
         console.log("BOOKING SUCCESS:", data);
@@ -435,6 +451,26 @@ function Form({ onBookingSuccess }) {
         setSuccessMessage(
           data.message || "Appointment booked successfully"
         );
+
+        if (isNewPatient) {
+
+          if (appointmentId)
+            setIsPrintPending(true);
+          autoPrintTimerRef.current = setTimeout(() => {
+            autoPrintTimerRef.current = null;
+            setIsPrintPending(false);
+            appbooking_print(appointmentId, patientId, invoiceNo);
+          }, AUTO_PRINT_DELAY);
+        } else {
+          lastBookedApptRef.current = appointmentId
+            ? { appointment_id: appointmentId, patient_id: patientId, invoice_no: invoiceNo }
+            : null;
+          setHistoryRefreshKey((k) => k + 1);
+        }
+
+
+
+
 
         // Refresh Appointment Data
         onBookingSuccess?.();
